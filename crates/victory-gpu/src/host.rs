@@ -720,7 +720,14 @@ fn bury(finished: u64) {
         let mut retired = queue.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
         if n != 0 {
-            done.extend(retired.drain(..n));
+            if n == retired.len() {
+                // Append the whole queue in bulk and keep its allocation for refills.
+                let mut batch = std::collections::VecDeque::from(done);
+                batch.append(&mut retired);
+                done = batch.into();
+            } else {
+                done.extend(retired.drain(..n));
+            }
         }
     }
     // (Dropped with no queue's lock held: a release each.)
@@ -3512,8 +3519,8 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
-    let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
+    let mut pieces: Vec<(usize, u32)> = flags.into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
     pieces.sort_unstable();
     pieces.dedup();
     pieces
@@ -3551,7 +3558,7 @@ mod relay_tests {
         // Copy a: piece 3 under two ranges, flagged under the first only;
         // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
         let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
-        let fetch = flagged_pieces(&flags);
+        let fetch = flagged_pieces(flags);
         assert!(fetch.contains(&(a, 3)));
         assert!(!fetch.contains(&(a, 4)));
         assert!(!fetch.contains(&(b, 3)));
@@ -3748,15 +3755,25 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
+    coalesce_ranges(ranges);
+}
+
+/// `ranges` in order, joined where they overlap or touch, in place.
+fn coalesce_ranges(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.is_empty() {
+        // Give back the allocation when no flight has ranges left.
+        *ranges = Vec::new();
+        return;
     }
-    *ranges = out;
+    ranges.sort_unstable();
+    // The later range is passed first. Keep and extend the earlier one.
+    ranges.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
+        }
+        previous.1 = previous.1.max(next.1);
+        true
+    });
 }
 
 /// Whether anything is in the air.
@@ -5008,6 +5025,24 @@ fn read_backs(list: &HostList) {
     }
 }
 
+/// Borrow short plans, or join touching and overlapping ranges in a scratch copy.
+fn with_read_back_ranges(declared: &[(usize, usize)], consume: impl FnOnce(&[(usize, usize)])) {
+    if declared.len() <= 1 {
+        consume(declared);
+    } else {
+        let mut ranges = declared.to_vec();
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, previous| {
+            if next.0 > previous.1 {
+                return false;
+            }
+            previous.1 = previous.1.max(next.1);
+            true
+        });
+        consume(&ranges);
+    }
+}
+
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
@@ -5019,16 +5054,9 @@ fn hand_back(back: &[Declared]) {
             if shadow.carded() {
                 continue;
             }
-            let mut sorted = declared.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
-            work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+            with_read_back_ranges(declared, |spans| {
+                work.extend(spans.iter().copied().map(|(from, to)| (shadow.clone(), from, to)));
+            });
         }
         #[cfg(feature = "diagnostics")]
         let scanning = std::time::Instant::now();
@@ -5058,21 +5086,14 @@ fn hand_back(back: &[Declared]) {
         // MB shaders wrote. Only ranges that overlap or touch are
         // joined: what lies between two was not given to shaders (the
         // snapshot does not hold it).
-        let mut sorted = declared.clone();
-        sorted.sort_unstable();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in sorted {
-            match spans.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => spans.push((from, to)),
+        with_read_back_ranges(declared, |spans| {
+            for &(from, to) in spans {
+                let written = shadow.copy_back(from, to - from);
+                COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::compared(from, to - from, written);
             }
-        }
-        for (from, to) in spans {
-            let written = shadow.copy_back(from, to - from);
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(from, to - from, written);
-        }
+        });
         shadow.copy_back_done(declared);
     }
 }
@@ -5372,11 +5393,15 @@ impl Host {
             return None;
         }
         // The ranges this submission's shaders may write, per copy.
-        let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let merged = crate::picked::lands().then(|| {
+            crate::picked::with(declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect(), &picked.written)
+        });
+        let source = merged.as_deref().unwrap_or(declared);
+        let selected = source.iter().filter(|(shadow, _)| merged.is_some() || shadow.carded());
+        let selected: Vec<_> = selected.collect();
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+            picked.looked.iter().filter(|l| !selected.iter().copied().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -5390,7 +5415,7 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if selected.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5398,7 +5423,7 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
-        for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
+        for shadow in selected.iter().copied().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
@@ -5564,16 +5589,16 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
+        for (shadow, ranges) in selected.iter().copied() {
+            let mut spans = ranges.clone();
+            spans.sort_unstable();
+            spans.dedup_by(|next, previous| {
+                if next.0 > previous.1 {
+                    return false;
                 }
-            }
+                previous.1 = previous.1.max(next.1);
+                true
+            });
             let twin = shadow.card_has_before();
             let lazy_copy = twin && lazy::on(shadow);
             let start = shadow.span().0 as usize;
@@ -5624,7 +5649,7 @@ impl Host {
         // the copies declared or sent up here.
         if lazy::min().is_some() {
             let mut copies: Vec<&Arc<crate::shadow::Shadow>> = Vec::new();
-            for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
+            for shadow in selected.iter().copied().map(|d| &d.0).chain(plan._synced.iter()) {
                 if lazy::on(shadow)
                     && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
                     && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
@@ -5852,7 +5877,7 @@ impl Host {
                 plan.picked_found(differs);
                 plan.lazy_found(differs);
                 plan.check_gpu_ro(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
+                let flags = plan
                     .ranges
                     .iter()
                     .filter(|r| !r.picked)
@@ -5862,9 +5887,8 @@ impl Host {
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                    });
+                let fetched = flagged_pieces(flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
@@ -6202,29 +6226,30 @@ impl Host {
             written.clear();
             narrow.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut narrowed = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    written.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                    written.extend(flight.texture_back_ranges.iter().copied());
                     if lazy::narrow() {
-                        narrowed.extend(flight.texture_back_ranges.iter().copied());
+                        narrow.extend(flight.texture_back_ranges.iter().copied());
                         for (shadow, r) in &flight.back {
                             if lazy::on(shadow) {
                                 for &(from, to) in r {
-                                    lazy::hot_within(shadow, from, to, &mut narrowed);
+                                    lazy::hot_within(shadow, from, to, narrow);
                                 }
                             } else {
-                                narrowed.extend(r.iter().copied());
+                                narrow.extend(r.iter().copied());
                             }
                         }
                     }
                 }
             }
-            join_ranges(written, ranges);
-            join_ranges(narrow, narrowed);
+            written.retain(|r| r.0 < r.1);
+            coalesce_ranges(written);
+            // The hot-piece scan can extend the last raw range.
+            narrow.retain(|r| r.0 < r.1);
+            coalesce_ranges(narrow);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -10029,7 +10054,7 @@ impl Batch {
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1;
-        if ahead {
+        if ahead && !crate::watch::kept_for_refresh() {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
@@ -10184,13 +10209,15 @@ impl Batch {
         let ahead = self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
+            if !crate::watch::kept_for_refresh() {
+                let ranges: Vec<(usize, usize)> = self
+                    .refreshes
+                    .iter()
+                    .filter(|r| r.0.asked_ahead())
+                    .map(|r| (r.1, r.2))
+                    .collect();
+                crate::watch::ask_ahead(&ranges);
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
@@ -10397,30 +10424,34 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// zeros for the rest; returns how many bytes were there. Safe while the
 /// runtime remaps title memory (the kernel, or a copy that takes the fault,
 /// reads). What the runtime's record says is mapped is read in one go each,
-/// and by pieces where that fails; memory it has no record of by pieces.
+/// and by pieces where that fails. Without any recorded run, try the whole
+/// span first. With recorded runs, the unread gaps stay zeroed.
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
-    dst.fill(0);
     let (start, len) = (src as usize, dst.len());
     let mut got = 0;
-    let mut runs = crate::inplace::shown_runs(start, len);
-    if runs.is_empty() {
-        runs.push((start, len));
-    }
-    for (at, n) in runs {
+    let shown = crate::inplace::shown_runs(start, len);
+    let fallback = [(start, len)];
+    let runs = if shown.is_empty() { &fallback[..] } else { &shown[..] };
+    let mut through = 0;
+    for &(at, n) in runs {
+        let offset = at - start;
+        if through < offset {
+            dst[through..offset].fill(0);
+        }
+        through = through.max(offset + n);
         let piece = &mut dst[at - start..at - start + n];
         if read_into(at as *const u8, piece) {
             got += n;
             continue;
         }
-        // (What failed may have written its first pages.)
-        piece.fill(0);
+        // The smaller attempts cover the failed span. Clear only bytes
+        // whose final attempt failed, even if an earlier attempt wrote them.
         for_pieces(at, n, 64 << 10, |from, n| {
             let piece = &mut dst[from - start..from - start + n];
             if read_into(from as *const u8, piece) {
                 got += n;
                 return;
             }
-            piece.fill(0);
             for_pieces(from, n, 4 << 10, |from, n| {
                 let piece = &mut dst[from - start..from - start + n];
                 if read_into(from as *const u8, piece) {
@@ -10431,6 +10462,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
             });
         });
     }
+    dst[through..].fill(0);
     got
 }
 
