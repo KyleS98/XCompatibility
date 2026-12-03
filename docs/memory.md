@@ -42,7 +42,11 @@ the owner of the real thing measured, it says so.
   shaders pick by index (so that none can be let go for not being drawn).
   Over the budget, Windows refuses new buffers, and the run ends. A finer
   grid for the windows and windows in place were both measured on
-  30 November and do not help (`docs/neo-changes.md`, item 29).
+  30 November and do not help (`docs/neo-changes.md`, item 29). From
+  2 December a PC of 16 GB with a card of 12 GB or more keeps up to 3 GB of
+  those windows in the card's own memory on the Series S profile, where the
+  card has Resizable BAR: on a stand-in the shared memory's peak was 7.2 to
+  8.6 GB against 10.0 to 10.6 (item 52).
 - **Page file.** What counts is *commit*: RAM plus page file. The process
   commits 25 GB on the Series S profile and 33 GB on Series X (to 40 GB at
   2560x1440 with frame generation), and the rest of the PC wants 8 to 20 GB
@@ -58,7 +62,9 @@ the owner of the real thing measured, it says so.
   pressure lines). The hand-back cannot help there: it gives back RAM, and
   commit stays. From 1 December the start says so, on the console and in
   the log (`memory` ... "Windows can give the game N GB more"), when less
-  commit is left than 32 GB on the Series S profile or 40 GB on Series X.
+  commit is left than 35 GB on the Series S profile or 46 GB on Series X
+  (32 and 40 until 2 December: the PC's commit was measured to rise by up
+  to 33.6 and 44.7 GB, item 52), and names the page file that would do.
 - **Disk.** The display driver keeps what it compiled for this title in its
   own cache: about 41 GB of 57 GB in NVIDIA's `DXCache` folder on the test PC
   after a preload.
@@ -215,6 +221,118 @@ and the pressure line end with the process's private bytes and the shared
 group's use. A PC of 16 GB runs out of that group's budget before it runs
 out of anything else (issue 26), and this line is where it shows.
 
+In a diagnostics build, `VICTORY_REGION_CENSUS=1` (off by default; not in
+release builds; with it off nothing is kept and no clock is read) adds the
+region census (`victory_gpu::region`): with the frame line, per frame and per
+region of title memory (the descriptor heaps; the 32-bit reservation's lead,
+write-combined and cached parts, and its five parts as the title asked for
+them; the pool; the arena; other placeholders; other memory) the guard faults
+and stores, blocks made read-only, kernel askings, refresh steps and bytes,
+runs sent up to the card, the card's passes, and the submissions' copies and
+fills, with their times. MB are 10^6 bytes, as in the frame line. A layout
+line says where each region lies, whether the reservation's split was told by
+the title or assumed, and what could not be kept for want of a slot ("not
+kept: N heaps, N reservations, N placeholders, N parts"; `censum.py` marks
+the gates when that is not 0).
+
+In the game the title places a descriptor heap of 38 MiB at the
+reservation's base, over all of its lead: the "heap" row is the lead (10 + 1
++ 27 MiB) and the "reservation lead" row is always 0. The parts line is the
+one that separates the 10, 1 and 27 MiB parts; nearly all of the heap row's
+work is in the 27 MiB part.
+
+Standing at 1440 in the bench's window (2 December, build 688645ee; runs
+c4_main and c4_main3; per frame, the mean of the two runs' medians):
+
+| Region | Guard faults | Stores beside the guard | Blocks made read-only | Refresh steps | Known to copy nothing | Refreshed (MB) | Runs sent up | Sent up (MB) | Submitting thread (ms) | The same, refreshes by MB (ms) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Heap (the lead) | 112 | 259 | 112 | 40 | 13 | 16.09 | 128 | 12.49 | 2.75 | 2.84 |
+| Reservation lead | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Reservation, write-combined 47 MiB | 6 | 2 | 6 | 7 | 3 | 0.62 | 147 | 0.52 | 0.22 | 0.12 |
+| Reservation, cached 100 MiB | 68 | 80 | 68 | 1 | 0 | 6.55 | 18,083 | 6.65 | 1.36 | 1.38 |
+| Pool (2,199 MiB) | 0 | 0 | 0 | 7,966 | 7,030 | 6.81 | 236 | 5.48 | 4.79 | |
+| Arena (24 GiB) | 0 | 0 | 0 | 2,403 | 2,318 | 4.98 | 14 | 0.76 | 2.32 | |
+| Other placeholders | 49 | 489 | 49 | 486 | 329 | 6.12 | 33 | 6.12 | 1.18 | |
+| Other memory | 0 | 0 | 0 | 197 | 122 | 0.41 | 24 | 0.07 | 0.41 | |
+
+"Submitting thread" is the submitting thread's time per region: its asking,
+its refreshes' wall time, the time recording sends and passes, all shared
+out (estimates; the counts and the MB are exact). The time of a step that
+crosses an edge (the title's 174 MiB buffer begins in the heap's 27 MiB part
+and runs to the reservation's end) is shared by the bytes it refreshed per
+region. The last column pools the four reservation rows' refresh time and
+shares it by MB refreshed instead (`censum.py`); the two readings agree
+within 0.1 ms a row. A third run of the same build (fj20_on) gives the same
+rows within 0.15 ms: heap 2.64, write-combined 0.22, cached 1.37, pool 4.91,
+arena 2.31, other placeholders 1.19, other memory 0.39.
+
+Against the log's own counts over the same spans: guard faults 240.16
+against 240.15 and 234.26 against 234.29; blocks made read-only 241.13
+against 241.15 and 235.80 against 235.76; kernel askings 218.95 against
+218.99 and 223.11 against 223.10; MB refreshed 41.55 against 41.55 and 41.94
+against 41.94. The shared times cover the frame line's refreshes (8.12 of
+8.09 ms, 8.12 of 8.08), 2.40 of 2.79 and 2.31 of 2.69 ms of the submission's
+asking, and 2.59 of 4.50 and 2.62 of 4.50 ms "for copies in the card's
+memory": 1.9 ms a frame of that part is neither sends nor passes (gathering
+what changed, the hashes' buffers, planning and closing the list) and is in
+no region's row.
+
+The census's own cost: the submitting thread's preparing is 25.5, 25.4 and
+25.4 ms a frame with it on and 24.4, 24.7 and 24.9 ms with it off in the
+same build (0.8 ms more), the world 35.4, 35.8 and 35.5 frames a second
+against 36.3, 36.0 and 35.5. A release build has none of it: 36.8 and 36.5
+frames a second against main's 35.6 and 36.4 in the same sittings, and the
+text "region census" is not in its executable.
+
+At 4K (one run, c4_4k) the write-combined part has 0.14 ms and 0.45 MB a
+frame, the heap 1.07 ms, the cached part 0.67 ms, the pool 4.53 ms, the
+arena 2.52 ms, other placeholders 0.48 ms (66 faults and 830 stores). On the
+walk with camera turns (c4_walk) the heaviest frames over the turn steps
+refresh, least / median / most: heap 9.7 / 22.1 / 28.8 MB, write-combined
+0.00 / 0.79 / 2.03, cached 3.0 / 9.7 / 22.7, arena 3.4 / 6.9 / 106.1.
+
+What the gates read (three standing runs at 1440, two with
+`VICTORY_PORT_CONSTANTS=1`, the walk):
+- G-d (the 47 MiB write-combined part): no. Its submitting-thread time is
+  0.20, 0.24 and 0.22 ms (0.11, 0.12 and 0.12 ms by MB), against 3.0 ms; the
+  heaviest turning frame refreshes 0.79 MB there (median), against 10 MB.
+  About 1,720 of the submissions' copies and fills a frame lie in that part
+  and are left to the card, with nothing refreshed for them.
+  `VICTORY_PORT_CONSTANTS=1` takes 7.61 ms off the preparing against the
+  census runs and 6.84 ms against the same build's flag-off runs (17.65 and
+  18.00 ms with it), while the world falls to 23.6 and 23.3 frames a second
+  (the submitting thread waits 10 to 11 ms a frame for the card); the share
+  of that saving the 47 MiB part could give is 0.39 ms (0.21 ms by MB).
+- G-c (guards outside the heap and the reservation): go, on faults and
+  stores: 521 a frame, all in other placeholders (48 faults opened and 472
+  stores beside the guard). Opened faults alone are under 100, and the
+  guards' share of the refreshes there is 0.82 ms, under 1.0. The arena has
+  no faults and no stores; its guard share is 0.81, 0.76 and 0.84 ms at 1440
+  and 1.01 ms at 4K against 1.0 ms, so the arena's own level is not shown by
+  these runs (the first round's build read 1.18, 0.92 and 0.84 ms).
+- G-b (the pool): reopen. 4.86, 4.73 and 4.91 ms of the submitting thread a
+  frame (4.53 at 4K), against 2.0 ms: about 200 kernel askings over 1.3 GB
+  and about 7,970 refresh steps a frame, 7,030 of them known to copy nothing.
+
+Known limits of these times (the counts and bytes do not depend on them):
+- A thread that waits for a long copy's parts takes other work from the
+  threads' shared queue, which can be the rest of the flush it is in. Refresh
+  steps then run inside another step on one thread; the census keeps one
+  step per thread, so the outer step loses the bytes and guard time it had
+  noted and its time holds the inner steps' time too. How often this happens
+  is not counted. It touches the rows with long copies (heap, cached,
+  arena) and takes from the rows with short ones (pool); no gate above is
+  near enough to its threshold to turn on it except the arena's own level.
+- A window's first reading of the counters and the census's work in the
+  submissions' copies and fills (about 10,000 a frame) lie inside the times
+  the frame line reports; they are part of the 0.8 ms above.
+- The census's tests need `--features diagnostics`.
+
+The first round's build (aabdcaa5) booked a step's time at its first byte,
+which left the write-combined and cached parts almost none of the refreshes'
+time (0.06 and 2.04 ms; 0.12 and 2.71 by MB), and cost 2.45 ms of the
+submitting thread a frame; its gates read the same three verdicts.
+
 ## The page file, and what happens when the game closes
 
 Neo makes no page file and cannot remove one. `pagefile.sys` is Windows' own
@@ -272,10 +390,122 @@ then the load has filled the memory and the file is no longer in Windows'
 cache, so the check reads all of it (16 GB here) from the disk at about
 0.45 GB a second, and the 16 GB it brings in run the PC short as well. The
 background work is now off on NVIDIA cards and that file is never opened:
-[docs/neo-changes.md](neo-changes.md), item 42.
+[docs/neo-changes.md](neo-changes.md), item 42. Windows takes that switch
+only in developer mode; without it the work stays on and the log warns
+(item 51).
 
 Not done: keeping the title from ending itself after a long frame. It is the
 title's own check, on its render thread after the present returns.
+
+## Where the difference to Mandy is
+
+Neo's peak working set was 10-11 GB above Mandy's in the bench (prison cell,
+Series X, 1440, RTX 3090 Ti, 63 GB). Most of that is not memory the layer
+commits: it is NVIDIA's shader cache file for the executable's name, mapped
+into the process and read whole when the device is made. Figures from
+earlier logs (runs named), not one controlled pair:
+
+| Region | Neo main | Mandy | How measured |
+|---|---|---|---|
+| Peak working set (bench "peak MB") | 40.1-41.7 GB | 29.6-30.2 GB | bench-results.tsv |
+| Working set at the menu, 12-45 s in | 18.1-20.9 GB | 6.0-6.5 GB | ds_neo98, bp_n4k, fj_m1440 (.mem) |
+| Growth through the world's load | +20.5 to +23 GB | +23.1 to +23.6 GB | same files |
+| Driver cache file in the working set | 14,094 of 16,384 MB from 13 s in | at most 512 MB | bg_b.watch; file sizes in DXCache |
+| Peak working set without that file | about 26.8 GB | about 29 GB | bg_b.watch at the peak |
+| PC memory shared with the card | 12.0-13.5 GB | 11.4 GB | each log's DXGI line |
+| - windows of title memory | 8.3-8.9 GB (1,340-1,400 of 6 MiB) | 7.3 GB | shared census; Mandy's census |
+| - texture staging blocks | 0.83-0.90 GB | 1.2 GB | same |
+| - upload and scratch | 1.0 + 0.77 GB | 0.32 + 0.06 GB | same |
+| Commit (private bytes) at the peak | 33.2-36.6 GB | not logged | not comparable yet |
+
+The two files are `33cba9ddd953f4b6.nvph` (victory.exe, 16 GiB) and
+`33cba9dd3cffeec2.nvph` (leonida.exe, 512 MiB). After the file's pages are
+taken out they stay out: 0 MB in the three minutes of a walk (bg_b.watch).
+
+`--set VICTORY_MEMORY_SAVER=1` (experimental, off; NVIDIA cards, since
+2 December whether the driver's background shader work is off or not:
+item 51) takes that file out of the process early ([docs/neo-changes.md](neo-changes.md), item
+50). It has one part, `VICTORY_CACHE_FILES_EARLY=1`, which also works by
+itself on any card: the pass over the driver's files comes 5 s after the
+first sweep once no pipeline was made for 5 s (18 to 22 s after the start in
+most runs, 49 and 57 s in two slow starts), not when the PC runs short at
+the world's load.
+
+Measured on 2 December beside main (c85b5fd2) with one instrument for both
+(`loadwatch.py`: working set, private bytes and the file's pages each
+second), stand1440 of the bench, build 3700d591:
+
+| | Neo main | Neo with the switch | Mandy |
+|---|---|---|---|
+| Peak working set | 40.6-41.8 GB | 29.7-30.7 GB | 30.5 GB |
+| The driver's file in it at that peak | 14,109 MB | 3 MB | 724 MB |
+| The PC's lowest free memory | 3.3-4.1 GB | 14.1-14.6 GB | 17.9 GB |
+| Peak commit (private bytes) | 37.1-38.1 GB | 39.4-39.9 GB | 34.2 GB |
+| PC memory shared with the card, at most | 12.9-13.7 GB | 14.5-15.2 GB | not read |
+| Frame rate in the bench's window | 36.3-36.7 | 35.2-35.8 | (docs/parity.md) |
+| Frame rate from 3 minutes in the world on | 36.9, 36.9 | 36.9, 36.8 | |
+
+(Main: five runs, lm_m1440a, lm_m1440c, j4_m1440, j5_m1440L, j5_m1440L2. The
+switch: j4_on1440, j5_on1440L, j5_on1440L2 and the 150 s j5_faces_on. Mandy:
+one run, lm_mandy. The last row is the two pairs of 480 s.)
+
+- **What it gives**: 10.5 to 11 GB less in the process's working set at the
+  peak, the same as Mandy's, and 10 GB more of the PC's memory free at its
+  lowest. The pass takes 1.2 to 1.4 s on a thread of its own (2.0 s once;
+  19,500 -> 5,500 MB) and the file's pages stay out (under 100 MB for the
+  rest of every run). The hand-back for a PC that ran short (about 5 s of
+  emptying where the world loads) does not come. They are pages of a file:
+  Windows takes such pages by itself when memory runs out, so the gain is
+  room for other programs and no emptying at the load, not a smaller game.
+- **Commit is not lowered; on this PC it is 2 GB higher for the first six
+  minutes.** With 12 GiB or more of the PC's memory free the layer keeps
+  windows of title memory it no longer reads for five minutes, not 10 s
+  (`ram_idle_ms`). Main is under that line while the world loads and the
+  switch never is, so about 200 more windows of 6 MiB stay (1,540-1,625
+  against 1,326-1,420). They go five minutes later: 480 s in, the windows
+  were 1,157 and 1,176 against main's 1,178, commit 35.0 and 35.4 GB
+  against 33.9, shared memory 10.2 and 10.6 GB against 10.1 (j5_m1440L2;
+  the other long run of main reached the world 50 s late and ended before
+  that). A PC of 32 GB or less does not keep them (`limited_host_ram`).
+- **The first three minutes in the world are about 1 frame a second
+  slower at 1440** (35.2 to 35.8 against 36.3 to 36.7 in the bench's
+  window), and the same from then on. Two things, both from where this PC's
+  free memory stands with the switch (14.1 to 14.6 GB). Under 16 GiB free
+  the sweep of every second lets go of host textures whose title memory is
+  unmapped (`host_texture_idle_ms`); it took about 10 ms on the submitting
+  thread 5 to 8 times a run before the hand-back, never in a run of main,
+  and never after it. And the hand-back for the process's size (over 20
+  GB held, a quiet minute) comes about 135 s into the world, inside the
+  window: 3.4 s on its own thread and some 20 s of frames 1.5 ms longer.
+  Main has its hand-back at the load. One run with
+  `VICTORY_HOST_TEXTURE_SWEEP=0` and no hand-back in its window had main's
+  frame rate (36.5, j5_on_ns): one run, so the split between the two is
+  not settled.
+- **4K**: 30.4 and 30.5 against 30.4 and 30.5; 125 and 126 frames over 50
+  ms in the window against 101 and 116 on main and 116 with the switch off
+  (the hand-back's seconds).
+- **With `VICTORY_TEXTURE_POOL=0` and `VICTORY_TEXTURE_MAX=1024`** (two
+  pairs): 36.0 and 36.7 against 37.2 and 36.7; 7 and 10 frames over 50 ms
+  in the window against 2 and 1, single frames of 55 to 118 ms about every
+  15 s between the cutscene's end and the hand-back (the one looked at
+  came 0.3 s after such a sweep, 61 ms of it waiting for the card), and
+  one of 51 ms after it. Peak working set 29.9-30.2 GB against 40.5-40.6.
+- **The picture** is within main's own run-to-run difference (the last four
+  screenshots: 1.7 to 2.3 against main, main against main 1.8 to 2.7), and
+  the faces of the cutscene change from one screenshot to the next 4 s
+  later. No crash, stall print or device lost in the 10 runs of this build
+  with the switch (nor in 9 of the build before it).
+- **Not measured**: a real PC of 16 or 32 GB, AMD and Intel cards, another
+  PC's driver file (this one is 16 GiB; the gain is as large as the file),
+  sessions over 8 minutes.
+
+The stream bound after SandBar-developer/VIctory-SandBar e4142045
+(`VICTORY_STREAM_BOUND=1` with `VICTORY_WINDOW_KB=256` and
+`VICTORY_WINDOW_TAILS=1`) was built with it (8aadcd2e) and taken out again
+(3700d591): in its one run beside main it committed 39.8 GB against 37.7
+and held 14.2 GB of shared memory against 13.4, in 17,004 pieces of 256 KiB
+against 1,600 windows, because each stream address named a window of its
+own.
 
 ## What is not done
 

@@ -1089,6 +1089,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> anyhow::Result<Host> {
+    #[cfg(feature = "diagnostics")]
+    crate::region::announce();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -1190,7 +1192,19 @@ fn create() -> anyhow::Result<Host> {
         // frame for ten seconds (nine stall dumps of 1 December, all on a
         // background thread at one instruction of `NvMemMapStoragex.dll`).
         // With the work off that file is never opened.
-        if background_off(std::env::var("VICTORY_D3D12_BACKGROUND").ok().as_deref(), crate::indirect::vendor(&device))
+        //
+        // Windows takes that switch only in developer mode (Microsoft's
+        // documentation of `D3D12_BACKGROUND_PROCESSING_MODE`): without it the
+        // call fails with 0x887a002d whatever the driver. That was issue 44's
+        // and issue 50's refusal on driver 621.24, not the driver: the test
+        // PC's 616.92 refused it the same way with developer mode switched
+        // off for one run (d2_cold_devoff, 2 December). With the work on, the
+        // cell's runs of 2 December had one freeze of 0.5 to 0.7 s on the
+        // card a few minutes in (four runs of four, warm and cold; none in
+        // the runs with it off), and the frame at the world's load took 1.7
+        // to 4.0 s against 1.8 to 2.4.
+        let vendor = crate::indirect::vendor(&device);
+        if background_off(std::env::var("VICTORY_D3D12_BACKGROUND").ok().as_deref(), vendor)
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
             let set = device6.SetBackgroundProcessingMode(
@@ -1206,15 +1220,33 @@ fn create() -> anyhow::Result<Host> {
                      shader cache file of the driver's under the driver's lock, which held the world's load up for half a \
                      minute; VICTORY_D3D12_BACKGROUND=1: on)"
                 ),
-                // Driver 621.24 refuses it (issue 44); 616.92 takes it.
-                Err(e) => tracing::info!(
-                    ok = false,
-                    error = format_args!("{:#010x}", e.code().0),
-                    "the driver did not take the switch of its background shader work: it stays on. If the world's load \
-                     stands still for half a minute, that work reading the driver's shader cache is the likely cause"
-                ),
+                Err(e) => {
+                    let error = format_args!("{:#010x}", e.code().0);
+                    if crate::tdr::developer_mode() {
+                        tracing::info!(
+                            ok = false,
+                            %error,
+                            "the driver did not take the switch of its background shader work: it stays on. If the \
+                             world's load stands still for half a minute, that work reading the driver's shader cache is \
+                             the likely cause"
+                        );
+                    } else {
+                        tracing::warn!(
+                            ok = false,
+                            %error,
+                            "{}",
+                            background_on_text()
+                        );
+                    }
+                }
             }
         }
+        // `VICTORY_MEMORY_SAVER` (`crate::saver`): under the umbrella its
+        // parts are for NVIDIA's cards, and none of them is read before this
+        // (the first reader is the submissions' sweep,
+        // `crate::residency::refresh`).
+        crate::saver::start(vendor);
+        crate::saver::announce();
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1346,8 +1378,26 @@ fn background_off(spec: Option<&str>, vendor: Option<u32>) -> bool {
     }
 }
 
+/// What the log says when the switch of the driver's background shader work
+/// was refused on a PC without Windows' developer mode (see where the device
+/// is made).
+fn background_on_text() -> &'static str {
+    "the driver keeps its background shader work on: Windows lets a program switch it off only in developer mode, \
+     which is off on this PC. With it on, the driver makes shaders again while you play: on the test PC one freeze \
+     of about half a second a few minutes into the world, and up to a second more at the world's load. Developer \
+     mode (Settings > System > For developers) lets Neo switch it off; it also lets apps from outside the Microsoft \
+     Store be installed, so it is your choice"
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_background_line_names_developer_mode_and_where_it_is() {
+        let t = super::background_on_text();
+        assert!(t.contains("developer mode") && t.contains("Settings > System > For developers"), "{t}");
+        assert!(t.contains("your choice"), "{t}");
+    }
+
     /// Off on NVIDIA unless asked for; on elsewhere unless switched off.
     #[test]
     fn background_work_is_off_on_nvidia_unless_asked_for() {
@@ -5388,6 +5438,8 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
+                    #[cfg(feature = "diagnostics")]
+                    let mut census_sends = crate::region::Timed::begin();
                     if let Some(own) = &own {
                         // Only the private snapshot is immutable for the entire
                         // asynchronous transfer. Keep shared staging on DIRECT.
@@ -5417,6 +5469,8 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
+                        #[cfg(feature = "diagnostics")]
+                        census_sends.sent(shadow.span().0 as usize, ranges);
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
@@ -5429,6 +5483,10 @@ impl Host {
                             }
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    census_sends.end(crate::region::Kind::SendNs);
+                    #[cfg(feature = "diagnostics")]
+                    let mut census_hash = crate::region::Timed::begin();
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
@@ -5472,10 +5530,16 @@ impl Host {
                         };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        for run in &runs {
+                            census_hash.hash(shadow.span().0 as usize, shadow.span().1 as usize, run.first, run.pieces);
+                        }
                         for run in runs {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    census_hash.end(crate::region::Kind::PassNs);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -5632,6 +5696,8 @@ impl Host {
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     let mut last_bound = (0u64, 0u64);
+                    #[cfg(feature = "diagnostics")]
+                    let mut census_compare = crate::region::Timed::begin();
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                             continue;
@@ -5649,7 +5715,11 @@ impl Host {
                         let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
                         card_pass(list, &r.span, size as u32, r.at, mode);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        census_compare.compare(r.declared.0, r.declared.1);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    census_compare.end(crate::region::Kind::PassNs);
                     list.Close()?;
                     list.cast()
                 })()
@@ -6809,6 +6879,8 @@ impl Host {
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            #[cfg(feature = "diagnostics")]
+            let census = crate::region::asking();
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
@@ -6827,6 +6899,8 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            #[cfg(feature = "diagnostics")]
+            drop(census);
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -9057,6 +9131,10 @@ impl HostList {
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
+                #[cfg(feature = "diagnostics")]
+                if let &Step::Copy(_, src, _) | &Step::Fill(_, src, _, _) = step {
+                    crate::region::left_to_card(src);
+                }
                 continue;
             }
             let (started, copied) = match step {
@@ -9074,6 +9152,8 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     crate::port::copied(dst, src, len);
+                    #[cfg(feature = "diagnostics")]
+                    crate::region::copied(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -9090,6 +9170,8 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    #[cfg(feature = "diagnostics")]
+                    crate::region::filled(src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -9835,6 +9917,8 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
+        #[cfg(feature = "diagnostics")]
+        let _census = crate::region::refreshes();
         let started = std::time::Instant::now();
         if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
             Self::update(&shadow, from, to);
@@ -9849,7 +9933,13 @@ impl Batch {
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
+        #[cfg(feature = "diagnostics")]
+        let census = crate::region::step(from, to);
         let copied = shadow.update(from, to - from);
+        #[cfg(feature = "diagnostics")]
+        if let Some(census) = census {
+            census.done(copied);
+        }
         let us = started.elapsed().as_micros() as u64;
         // For the long frames' line: the copies of 256 KiB and more, whole ranges and parts.
         if copied >= 256 << 10 {
@@ -9924,6 +10014,8 @@ impl Batch {
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let _flush = crate::timeline::span("refreshes of copies");
+        #[cfg(feature = "diagnostics")]
+        let _census = crate::region::refreshes();
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
@@ -9995,6 +10087,8 @@ impl Batch {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        #[cfg(feature = "diagnostics")]
+        let _census = crate::region::refreshes();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each(due.len(), move |i| {
@@ -10061,7 +10155,11 @@ impl Batch {
         }
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
         let _flush = crate::timeline::span("refreshes of copies");
+        #[cfg(feature = "diagnostics")]
+        let census = crate::region::refreshes();
         self.flush_all();
+        #[cfg(feature = "diagnostics")]
+        drop(census);
         SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
@@ -10978,6 +11076,8 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        #[cfg(feature = "diagnostics")]
+        crate::region::frame_ends();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -11041,6 +11141,8 @@ impl Meter {
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::region::line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;

@@ -1360,7 +1360,7 @@ profiler, and A/B switches that flip while the game runs.
       where it read 633, and the two left are the `VICTORY_LEAVE_OUT` ones.
     - **A driver that refuses to switch its background shader work off
       says so**, with its error code (driver 621.24 did, in issue 44;
-      616.92 here takes it).
+      616.92 here takes it). It was developer mode, not the driver: item 51.
     **Tested** in the cell against `main` (c97b1d86), one run each, the
     1440p line: 33.3 to 33.9 frames a second against 33.1 to 34.0, the new
     lines in the log, no others changed.
@@ -1400,3 +1400,286 @@ profiler, and A/B switches that flip while the game runs.
     row and was made again). The pictures differ by no more than two runs of
     `main` do (mean absolute difference 1.7 to 4.0 of 255, 8.3 between two
     `main` runs). DLSS off and AMD's upscaler take no path this touches.
+
+47. **A bench beside Mandy and SandBar** (2 December; no change to the
+    program). One command per run for Neo, Mandy (99a29d10e) and SandBar
+    (e8d65e5a) on the same save and scenes, the same checks before a run and
+    one summary line after it; scripts outside the repository, the method in
+    [parity.md](parity.md). The window of a standing run is the same span of
+    the scene for every build: the 90 s from 70 s after the first world
+    frame, past the save's opening cutscene (60 to 66 s in every run read).
+    **Measured** so far: earlier runs read again with it move 0.3 frames a
+    second at most at the median, and most of their frames over 50 ms were
+    the cutscene's (Neo, 8 cores: 11 of 3,088 frames in the window against
+    165 of 4,647 with the old one). SandBar starts and preloads (25,789
+    shaders in a minute), but the harness's memory guard stopped both of its
+    starts before the world (working set 41.4 GB, and 42.2 GB still rising,
+    with 38 to 42 GB free before the start); it was not started a third
+    time that night, so it has no row yet, and its ideas are judged by
+    porting them into Neo behind switches. The timed table of Neo (9ad502e1)
+    and Mandy was run on 2 December, every run valid: at 1440 Neo 35.6, 36.2
+    and 36.8 frames a second (three runs, 1.2 apart) and Mandy 33.9 and 35.7
+    (two runs, 1.8 apart), so no difference between the two shows at 1440;
+    on 8 cores Neo 34.4, Mandy 35.4 (single runs); at 4K Neo 30.3 and 30.6
+    (Mandy has no 4K output); Neo's walk 31.4. Differences under about 2
+    frames a second between single runs are not differences. Mandy's working
+    set is 10 to 12 GB smaller than Neo's. Two runs of Neo differ in the
+    picture by about 2 of 255 (1.8 to 2.0, no part over 6 levels).
+
+48. **A census of the memory the copies' work lies in** (2 December;
+    diagnostics builds only, `VICTORY_REGION_CENSUS=1`, off by default; a
+    release build has none of it, and with the switch off a diagnostics
+    build keeps nothing and reads no clock for it). The frame line says how
+    long refreshes, guards, askings, sends up to the card and the card's
+    passes take; the census says in which memory: the shader-visible
+    descriptor heaps, the title's 185 MiB reservation of 32-bit graphics
+    memory cut as the title asks for it (the lead of 10 + 1 + 27 MiB, the
+    47 MiB write-combined part, the 100 MiB cached part, and each of its five
+    parts on a line of their own), the pool (the largest committed
+    write-combined allocation of 1 GiB or more), the arena (the first
+    placeholder of 4 GiB or more with a GPU protection bit), the title's
+    other placeholders and other memory. In the game a descriptor heap of
+    38 MiB covers the reservation's whole lead, so the "heap" row is the lead
+    and the "reservation lead" row stays 0. Up to four lines each second
+    beside the diagnostics' own, `key=value` per region, and a layout line
+    when the layout changes (with what could not be kept for want of a
+    slot); `censum.py` (outside the repository) reads them inside the bench's
+    window, checks their sums against the log's own counts, prints how much
+    of the frame line's parts the census covers and reads three gates. Times
+    shared out are estimates and the lines say so: a flush's wall time by
+    the steps' time, an asking's by the bytes asked, sends by bytes, passes
+    by their bytes (hash passes by their pieces), and the time of a step or
+    guard call that crosses a region's edge by the bytes it refreshed there
+    (by its range's bytes when it copied nothing). After
+    SandBar-developer/VIctory-SandBar 77722f79 (refreshes and guards by
+    region) and d8275266 (the copy counter), GPL-3.0: the ideas only.
+    **Measured** (build 688645ee, standing at 1440 in the bench's window,
+    three runs with the census on and three with it off; numbers in
+    `docs/memory.md`): every sum check within 0.1 % (guard faults, blocks
+    made read-only, kernel askings, MB refreshed); the shared times cover
+    the frame line's refreshes whole, 86 % of the submission's asking and
+    58 % of "for copies in the card's memory" (1.9 ms a frame of that part
+    is neither sends nor passes and is in no region's row). It costs 0.8 ms
+    of the submitting thread's preparing a frame (25.4 against 24.7 ms).
+    The layout is as the title asks (185 MiB, parts 10 / 1 / 27 / 47 /
+    100 MiB "as the title asked", a heap of 38 MiB over the lead, a pool of
+    2,199 MiB, an arena of 24 GiB, nothing left unkept). Gates: G-d no (the
+    47 MiB part 0.20 to 0.24 ms of the submitting thread, 0.11 to 0.12 ms
+    by MB, against 3.0; 0.79 MB in the heaviest turning frame against 10;
+    `VICTORY_PORT_CONSTANTS=1` takes 7.61 ms off against the census runs,
+    6.84 ms against the flag-off runs, and the world falls to 23 frames a
+    second with it), G-c go (521 faults and stores a frame in other
+    placeholders; the arena has none, and its guard share of 0.76 to
+    0.84 ms at 1440 and 1.01 ms at 4K against 1.0 does not show the arena's
+    own level), G-b reopen (the pool 4.73 to 4.91 ms). Known limit: refresh
+    steps can run inside another step on one thread (a thread waiting for a
+    long copy's parts takes other work from the shared queue); the census
+    keeps one step per thread, so the outer step's time then holds the inner
+    steps' and its bytes and guard time are lost. It is not counted how
+    often; the counts and bytes do not depend on it, the times of the rows
+    with long copies do. The first round's build (aabdcaa5) booked a step's
+    time at its first byte and cost 2.45 ms a frame; it read the same three
+    verdicts. A release build has none of it (the text "region census" is
+    not in its executable; 36.8 and 36.5 frames a second against main's
+    35.6 and 36.4, and the picture within main's own run-to-run difference).
+    The census's tests need `--features diagnostics`.
+
+49. **A package file whose bytes do not decompress is named** (2 December;
+    [issue 31](https://github.com/KyleS98/VIctory-Neo/issues/31)). A
+    DirectStorage request that fails now names the file it read
+    (`file=...` on the `dstorage: request failed` line; before, only the
+    offset and sizes). When a zlib stream from a package file does not
+    inflate, one error line a file says the file is probably damaged and to
+    copy it again: on a console the title's own bytes always inflate, so the
+    file differs from what was shipped. In issue 31 two requests at the same
+    offsets of `levels.rpf` failed in every run, and the game then read a
+    null object at `+0x4f28e0f`; the same two chunks of this PC's copy
+    inflate to the 4,384 and 2,224 bytes the requests ask for. BCPack
+    failures are named but not called damage (they could be our decoder's).
+    Test `a_stream_that_does_not_inflate_names_its_file_once`; a prison-cell
+    run of the release build: 36.8 frames a second, no failed request, the
+    picture within main's own run-to-run difference.
+
+50. **Less of the PC's memory in use at the peak, experimental:
+    `VICTORY_MEMORY_SAVER=1`** (2 December; off by default; NVIDIA cards).
+    Neo's peak working set was 10-11 GB above Mandy's, and that is the
+    display driver's shader cache file for `victory.exe` (16 GiB on the test
+    PC, read whole when the device is made), not memory the layer commits
+    ([docs/memory.md](memory.md), "Where the difference to Mandy is", with
+    the table). The umbrella turns on one part, usable by itself on any
+    card; a value set by hand (`0` included) always wins:
+    `VICTORY_CACHE_FILES_EARLY=1` takes the driver's files out of the
+    process 5 s after the first sweep once no pipeline was made for 5 s
+    (the existing `VICTORY_CACHE_FILES` pass waits 90 s and a quiet
+    minute), again 30 s after a pass that gave back 512 MB or more, and also
+    from the memory watch while nothing is submitted. Under the umbrella it
+    is left out on other cards and where the driver's background shader work
+    stays on (a driver that refuses the switch, issue 44, or
+    `VICTORY_D3D12_BACKGROUND=1`): the stalls after early passes in November
+    were that work. One start-up line on `victory_gpu::memory` names what is
+    on, what is left out and why. `VICTORY_LIMITED_RAM=1` (a test aid, not
+    under the umbrella) gives a bigger PC the fixed settings of one of 32 GB
+    or less; the hand-back's lines and the rules that go by free memory stay
+    the PC's own. Measured beside main c85b5fd2 (prison cell, RTX 3090 Ti,
+    63 GB, build 3700d591; 10 runs with the switch, none with a crash, a
+    stall print or a lost device): at 1440 the peak working set 29.7-30.7
+    GB against 40.6-41.8 (Mandy 30.5), the PC's lowest free memory 14.1-14.6
+    GB against 3.3-4.1, the pass 18 to 22 s after the start in 1.2-1.4 s,
+    no hand-back for a PC that ran short. What it costs on this PC: peak
+    commit 39.4-39.9 GB against 37.1-38.1 and 1.2-1.5 GB more shared memory
+    for the first six minutes (with 12 GiB free the layer keeps idle windows
+    of title memory five minutes; equal at 480 s); 35.2-35.8 frames a second
+    against 36.3-36.7 in the bench's window and 36.8-36.9 against 36.9 from
+    three minutes in the world on (under 16 GiB free the sweep lets go of
+    host textures, and the hand-back for the process's size falls in the
+    window); 4K the same (30.4, 30.5 against 30.4, 30.5); with
+    `VICTORY_TEXTURE_POOL=0` and `VICTORY_TEXTURE_MAX=1024` 36.0 and 36.7
+    against 37.2 and 36.7, with 7 and 10 frames over 50 ms in the window
+    against 2 and 1. With the switch off: 36.5 against main's 36.5 at 1440
+    and 30.5 against 30.5 and 30.4 at 4K, the same windows and commit, no
+    line of the saver. The picture within main's run-to-run difference in
+    every pair; the cutscene's faces change between screenshots 4 s apart.
+    Not measured: a real PC of 16 or 32 GB, AMD and Intel cards, another
+    PC's driver file, sessions over 8 minutes. **Built with it and taken
+    out again: the stream bound** (`VICTORY_STREAM_BOUND=1` with
+    `VICTORY_WINDOW_KB=256` and `VICTORY_WINDOW_TAILS=1`; commit 8aadcd2e, a
+    port of SandBar-developer/VIctory-SandBar e4142045 and 9de6e35f,
+    GPL-3.0; reverted in 3700d591): a mesh's vertex stream read through a
+    root view copied up to the next texture in use, not its 4 MiB cell and 2
+    MiB on. In its one run beside main it committed 39.8 GB against 37.7
+    and held 14.2 GB of shared memory against 13.4, in 17,004 pieces of 256
+    KiB against 1,600 windows. What a second try needs: a stream ask takes
+    a window that already holds its range (`lookup(address, len, true)`, the
+    rule of `find_any`), since each stream address named a window of its
+    own and one model's memory was copied many times; index entries of
+    textures leave when the title frees or unmaps their memory, not only
+    when the resource goes (a stale start cuts a stream short); a root UAV
+    and a root SRV at one address outside title buffers share one copy
+    again; the bound stays idle on the 4 MiB grid, where it can only add a
+    second window. Tests: the umbrella's rule and line, the cards it is left
+    out on, the early schedule, the next pass, the limited PC.
+
+51. **The driver's background work is switched off only in Windows'
+    developer mode, and the log says so** (2 December). Item 42 turns the
+    driver's background shader work off on NVIDIA cards
+    (`SetBackgroundProcessingMode` with `DISABLE_BACKGROUND_WORK`), and
+    item 50's memory saver was left out wherever that switch was refused.
+    Issues 44 and 50 had it refused on driver 621.24 (`0x887a002d`), and
+    item 45 put that down to the driver. It is developer mode: Microsoft's
+    documentation of `D3D12_BACKGROUND_PROCESSING_MODE` gives that mode
+    only in developer mode; the test PC has it on, and with it switched off
+    for one run (d2_cold_devoff, then on again) its driver 616.92 refused
+    the switch with the same `0x887a002d`. So most players never had the
+    work off. What it costs with the work on, the cell at 1440, bin\lm2
+    (main's code): one freeze of 0.5 to 0.7 s a few minutes into the world,
+    nearly all of it waiting for the card (four runs of four: 734 and 730
+    ms with the driver's files in Windows' cache, 492 and 717 ms with them
+    taken out first; none in the runs with the work off, whose longest
+    frames were 46 to 53 ms), the frame at the world's load 1.7 to 4.0 s
+    against 1.8 to 2.4, frame rate the same (36.1-36.7). No half-minute
+    stop came in these runs. **Changes:** where the switch is refused and
+    developer mode is off, the log warns: `the driver keeps its background
+    shader work on: Windows lets a program switch it off only in developer
+    mode, which is off on this PC ...`, with where to turn it on and that it
+    is the player's choice (`crate::tdr::developer_mode` reads
+    `AllowDevelopmentWithoutDevLicense`). With developer mode on and the
+    switch still refused, the line is as before. **The memory saver's
+    umbrella is for NVIDIA cards whatever that work**: with the work on,
+    the early pass added no stall (d2_bgE1 warm: 36.1 frames a second, the
+    same 730 ms freeze; d2_cold_bgE1 cold: 36.6, 717 ms, the load's frame
+    1.7 s, peak working set 33.6 GB against 41.0 and lowest free memory
+    10.5 GB against 3.4 in the cold run of main, d2_cold_off1).
+    **Measured beside it, not changed: windows of title memory in card
+    memory the CPU maps** (`VICTORY_WINDOWS_BAR_MB=3072`, off by default;
+    Mandy's launcher sets it on PCs under 48 GB). The windows are what fills
+    the memory a 16 GB PC's card may share (half the RAM, about 7.5 GB:
+    issue 50 ended at 7,456 of 7,475 MB, 5,730 MB of it windows). Series X
+    1440 on the 24 GB card: shared memory at most 10.0 GB against 13.1, the
+    lowest free memory 6.3 GB against 3.2, 36.8 frames a second against
+    36.5, no frame over 50 ms. On a stand-in for issue 50's PC (Series S,
+    `--card-mb 8100`, `VICTORY_VRAM_BUDGET_MB=7127`), two runs each: shared
+    7.5-7.8 GB against 9.9-10.8, 37.5 and 39.0 frames a second against 38.4
+    and 38.2, but 51 and 72 frames over 50 ms in the window against 4 and 2,
+    the textures with about 1 GB less of the card (2,185 MB of copies
+    against 3,177; new textures wait). The process's private memory is the
+    same either way, and so is Windows' commit (44.3 GB against 44.7 GB more
+    than before the start, at 1440): Windows charges commit for card memory
+    too, so it does not help a PC short of commit (issues 47, 49, 53).
+    (That was Series X. On Series S the commit was 1.6 to 3.4 GB lower with
+    it: item 52.)
+
+52. **The commit asked for at the start covers what was measured, and a
+    16 GB PC with a 12 GB card keeps windows in the card's memory** (2
+    December). Measured first, on the RTX 3090 Ti in the prologue's cell:
+    the rise of Windows' committed bytes from before the start to the most,
+    in GiB, which is what the start compares with what is left.
+
+    | Profile and card | Runs | Rise |
+    |---|---|---|
+    | Series X 1440, developer mode on | w_x_main2, dm_on | 43.6, 44.1 |
+    | Series X 1440, developer mode off | x_devoff_c1 | 43.2 |
+    | Series X 4K, developer mode off | x_devoff_4k1 | 44.7 |
+    | Series X 1440 with `VICTORY_MEMORY_SAVER=1`, developer mode off | dm_off_saver | 45.8 |
+    | Series S, an 8 GB card's budget | w_s8_main1, 2 | 29.8, 28.9 |
+    | Series S, a 12 GB card's budget | s12_main1, 2, 3 | 31.6, 32.9, 32.8 |
+    | Series S, the whole 24 GB card | s24_main1 | 33.6 |
+
+    The start asked for 40 GiB on Series X and 32 on Series S (item 43), so
+    a PC that had just that left could still run out by up to 5 GiB later in
+    the load: issues 47 and 49 (32 GB, a Radeon RX 9070 XT) ended out of
+    commit after 13 to 24 minutes. **It asks for 46 and 35 now**
+    (`crate::commit`), with a page file Windows manages grown to that before
+    the title runs. Where it cannot grow (a fixed size), the warning names
+    the size that would do on that PC: the page file there and what is
+    short, rounded up to 4 GiB (issue 38's PC: 20,480 MB), where it said
+    32,768 MB for every PC; the line said when the commit runs out all the
+    same repeats that size (40,960 MB when the start had room).
+
+    **Windows of title memory in card memory the CPU maps, by itself on a
+    PC of 16 GB with a card of 12 GB or more on the Series S profile**
+    (`VICTORY_WINDOWS_BAR_MB` unset: 3,072 MB where the budget of the PC's
+    memory shared with the card is under 10,240 MB and the card's own budget
+    is 10,752 MB or more; `crate::shadow::default_windows_bar_mb`). Item 51
+    measured it on Series X and on an 8 GB card's budget; issue 48's PC
+    (16 GB, an RTX 3060) is a 12 GB card, so it was measured with one's
+    budget too (`--card-mb 12000`, `VICTORY_VRAM_BUDGET_MB=11229`, Series S
+    1440, the build of main e48222a2, alternating):
+
+    | | With it (s12_bar1-3) | Without (s12_main1-3) |
+    |---|---|---|
+    | Shared memory at its peak | 7,157, 8,552, 7,363 MB | 10,033, 10,635, 10,434 MB |
+    | Shared memory once the world had loaded | 5.7 to 6.5 GB | 8.3 GB |
+    | Frames a second (median) | 41.0, 39.9, 40.3 | 39.8, 38.3, 39.5 |
+    | Frames over 50 ms in the window | 3, 31, 2 | 4, 1, 3 |
+    | Commit's rise | 29.5, 31.3, 29.6 GiB | 31.6, 32.9, 32.8 GiB |
+
+    The second run put fewer windows in the card (they go there only while
+    a fifth of the card's budget is free, so how many do depends on when
+    textures came in), and its long frames came two minutes into the world.
+    A 16 GB PC allows about 7.5 GB (issue 50: 7,475 MB); the stand-in has no
+    such limit, and issue 50's PC got past the cell, where the stand-in for
+    it (item 51) shows about 10 GB, so the figures say how much room is won,
+    not where a real PC stops. On Series X the peak stayed over that with it (10.0 GB),
+    and with an 8 GB card's budget it cost textures and stutter (item 51),
+    so neither gets it by itself. Without Resizable BAR the card has no such
+    memory (`GPUUploadHeapSupported`, said at the start as `card memory the
+    CPU maps supported=`), and the windows stay where they were.
+    `VICTORY_SHARED_BUDGET_MB=<n>` is a test aid: the shared budget taken as
+    that, for this choice only. The README's quick start now has the
+    Windows settings this depends on (page file, Resizable BAR, developer
+    mode).
+
+    Checked in game with the change's build: with the 12 GB card's budget
+    and `VICTORY_SHARED_BUDGET_MB=7475`, the default said so at the start
+    and the shared memory's peak was 7,223 MB, 40.2 frames a second, 4 over
+    50 ms (cw_s12_def1); Series X with the defaults 36.5 and 36.5 frames a
+    second against main's 36.1 to 36.7 that evening, the picture as main's
+    (cw2_x1, cw2_x2); and in a job whose per-process limit of 34 GiB stood
+    in for a PC short of commit, the start asked for 35,840 MB, could not
+    get it, and said so with the page file to set. (The first build kept
+    the decision's slow part inline in the windows' ask and ran 36.0 frames
+    a second twice. Three interleaved rounds in one hour showed no
+    difference: main 35.7, 36.6 and 35.8, that first build 35.8, 36.4 and
+    36.3, this one 36.0, 36.0 and 35.8, the submit thread's time a frame
+    overlapping in all three; main alone ran 35.7 to 36.7 that day. The
+    slow part is out of line all the same.)

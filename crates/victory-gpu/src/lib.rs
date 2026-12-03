@@ -34,6 +34,8 @@ pub mod console;
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod region;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
@@ -103,6 +105,8 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 mod sampled;
+#[cfg(windows)]
+mod saver;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
